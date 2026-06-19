@@ -1,29 +1,61 @@
 # Python
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 
 # Logs
 *.log
+*.logs
+log/
+logs/
 
-# Database
+# Trade Logs
+*_trades.log
+smc_trades.log
+
+# Databases
 *.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 
 # Secrets
 access_token.json
 config.json
+credentials.json
+*.key
+*.pem
 
 # Browser Driver
 msedgedriver.exe
+chromedriver.exe
 
 # Backtest Scripts
 backtest_*.py
 
 # Backtest Results
 backtest_*.csv
+backtest_*.xlsx
+backtest_*.json
 
-# Trade Logs
-*_trades.log
-smc_trades.log
+# Market Data
+Market_Data/
+data/
+exports/
+
+# Python Virtual Environments
+venv/
+.venv/
+env/
 
 # VS Code
 .vscode/
+
+# JetBrains
+.idea/
+
+# OS Files
+.DS_Store
+Thumbs.db

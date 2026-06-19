@@ -18,7 +18,7 @@ from ip_update_windows import ensure_ip_whitelisted
 IST = pytz.timezone("Asia/Kolkata")
 
 # ---------------- logging ----------------
-LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nifty_banknifty_913angle_trades.log")
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banknifty_913angle_trades.log")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(message)s",
@@ -28,13 +28,13 @@ logging.basicConfig(
         logging.FileHandler(LOG_PATH, encoding="utf-8"),
     ],
 )
-log = logging.getLogger("nifty_banknifty_913angle")
+log = logging.getLogger("banknifty_913angle")
 
 # ---------------- CONFIG ----------------
-STRIKE_STEPS = {"NIFTY": 50, "BANKNIFTY": 100}
+STRIKE_STEPS = {"BANKNIFTY": 100}
 KITE_INTERVALS = {"5m": "5minute", "15m": "15minute"}
 HISTORY_DAYS = 15
-ST_PERIOD = 10
+ST_PERIOD = 7      # backtest sweep: 7/2.0 gave best combined win rate (64.9%) over default 10/2.0
 ST_MULT = 2.0
 MASTER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kite_instrument_master.csv")
 MASTER_MAX_AGE_DAYS = 3
@@ -42,17 +42,16 @@ CAPITAL_CAP_THRESHOLD = 500000  # once funds >= 5L, cap position size
 MAX_LOTS_AFTER_CAP = 20
 ORDER_STATUS_RETRIES = 5
 ORDER_STATUS_DELAY = 1
-NIFTY_ALLOWED_WEEKDAYS = {0, 3, 4}   # Mon, Thu, Fri (0=Mon ... 6=Sun) — avoid Tue expiry theta/delta risk
-BANKNIFTY_MAX_DTE = 5                # only trade BANKNIFTY within the last 5 days to expiry (premium too high otherwise)
+BANKNIFTY_MAX_DTE = 5   # only trade BANKNIFTY within the last 5 days to expiry (premium too high otherwise)
 
 # trading session times (local machine time)
 start_time = datetime.time(9, 20)
-end_time = datetime.time(23, 55)
+end_time = datetime.time(15, 30)
 exit_time_buffer_seconds = 180  # seconds before end_time to force exit
-eod_exit_time = datetime.time(15, 15)  # force-exit any open position at/after this time
+eod_exit_time = datetime.time(15, 0)  # force-exit any open position at/after this time
 
 # symbols: (symbol_name, kite tradingsymbol on NSE)
-symbols = [("NIFTY", "NIFTY 50")]
+symbols = [("BANKNIFTY", "NIFTY BANK")]
 
 # trade state
 Buy = False
@@ -226,12 +225,6 @@ def is_symbol_tradeable(symbol_name):
     """Entry gate only — exits/position management always run regardless of this."""
     today = datetime.date.today()
     expiry = get_nearest_expiry(symbol_name)
-    if symbol_name == "NIFTY":
-        if today.weekday() not in NIFTY_ALLOWED_WEEKDAYS:
-            return False, f"NIFTY: not Mon/Thu/Fri ({today.strftime('%A')}) — skipping entries"
-        if expiry is not None and today == expiry:
-            return False, "NIFTY: expiry day — skipping entries"
-        return True, None
     if symbol_name == "BANKNIFTY":
         if expiry is None:
             return True, None
