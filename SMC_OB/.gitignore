@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+
+# Logs
+*.log
+
+# Database
+*.db
+
+# Secrets
+access_token.json
+config.json
+
+# Browser Driver
+msedgedriver.exe
+
+# Backtest Scripts
+backtest_*.py
+
+# Backtest Results
+backtest_*.csv
+
+# Trade Logs
+*_trades.log
+smc_trades.log
+
+# VS Code
+.vscode/
