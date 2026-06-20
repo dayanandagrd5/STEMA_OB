@@ -1,0 +1,17 @@
+{
+  "CRUDEOIL": {
+    "date": "2026-06-19",
+    "Buy": false,
+    "Sell": false,
+    "CE_Existing_trade": null,
+    "PE_Existing_trade": null,
+    "CE_qty": 0,
+    "PE_qty": 0,
+    "CE_stop_loss": 0,
+    "PE_stop_loss": 0,
+    "CE_entry_price": null,
+    "PE_entry_price": null,
+    "CE_entry_time": null,
+    "PE_entry_time": null
+  }
+}

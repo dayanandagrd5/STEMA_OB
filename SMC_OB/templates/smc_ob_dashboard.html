@@ -1,0 +1,366 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>SMC OB — Paper Trade Monitor</title>
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#131722;--panel:#1a1e2e;--card:#1e2235;--border:#2a2e3e;
+  --text:#d1d4dc;--muted:#787b86;--accent:#2962ff;
+  --green:#26a69a;--red:#ef5350;--yellow:#f5a623;
+}
+body{background:var(--bg);color:var(--text);
+     font-family:-apple-system,'Trebuchet MS',sans-serif;font-size:12px;
+     height:100vh;display:flex;flex-direction:column;overflow:hidden}
+#topbar{display:flex;align-items:center;gap:10px;padding:8px 12px;
+        background:var(--panel);border-bottom:1px solid var(--border);flex-shrink:0}
+select{background:#252a3a;color:var(--text);border:1px solid var(--border);
+  border-radius:3px;padding:3px 7px;font-size:12px}
+label{color:var(--muted);font-size:10px}
+.btn{border:none;border-radius:3px;padding:4px 12px;font-size:11px;
+     cursor:pointer;font-weight:600;background:var(--accent);color:#fff}
+.btn:hover{opacity:.85}
+#main{display:flex;flex:1;overflow:hidden}
+#chart-col{flex:1;display:flex;flex-direction:column;overflow:hidden}
+#chart{flex:1;min-height:0;position:relative}
+#side{width:320px;flex-shrink:0;display:flex;flex-direction:column;
+      border-left:1px solid var(--border);overflow-y:auto;padding:8px;gap:8px}
+.card{background:var(--card);border-radius:4px;padding:8px 10px;border:1px solid var(--border)}
+.card h3{font-size:10px;text-transform:uppercase;color:var(--muted);margin-bottom:6px;letter-spacing:.05em}
+.row{display:flex;justify-content:space-between;align-items:center;padding:2px 0}
+.lbl{color:var(--muted);font-size:11px}
+.val{font-weight:600;font-size:12px}
+.val.green{color:var(--green)}.val.red{color:var(--red)}
+table{width:100%;border-collapse:collapse;font-size:10.5px}
+th{text-align:left;color:var(--muted);font-weight:600;padding:3px 4px;border-bottom:1px solid var(--border)}
+td{padding:3px 4px;border-bottom:1px solid var(--border)}
+tr.win td.pts{color:var(--green)}
+tr.loss td.pts{color:var(--red)}
+#status-bar{display:flex;gap:10px;padding:4px 10px;background:var(--panel);
+            border-top:1px solid var(--border);flex-shrink:0;font-size:10px;color:var(--muted)}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:3px}
+.dot.green{background:var(--green)}.dot.red{background:var(--red)}
+.legend-sw{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px}
+</style>
+</head>
+<body>
+
+<div id="topbar">
+  <strong style="color:var(--accent);font-size:13px">SMC OB — Paper Trade Monitor</strong>
+  <label>Symbol</label>
+  <select id="sel-symbol" onchange="onSymbolChange()">
+    <option value="NIFTY" selected>NIFTY</option>
+    <option value="BANKNIFTY">BANKNIFTY</option>
+    <option value="SENSEX">SENSEX</option>
+    <option value="CRUDEOIL">CRUDEOIL</option>
+  </select>
+  <label>Trades</label>
+  <select id="sel-source" onchange="fetchData()">
+    <option value="backtest" selected>Backtest (30d)</option>
+    <option value="paper">Live Paper Trades</option>
+  </select>
+  <button class="btn" onclick="fetchData()">Refresh</button>
+  <span id="bt-summary" style="margin-left:auto;color:var(--muted);font-size:10px"></span>
+</div>
+
+<div id="main">
+  <div id="chart-col">
+    <div id="chart"></div>
+  </div>
+  <div id="side">
+    <div class="card">
+      <h3>Active Position</h3>
+      <div id="active-pos">
+        <div class="row"><span class="lbl">No open position</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Order Block Legend</h3>
+      <div class="row"><span><span class="legend-sw" style="background:#26a69a"></span>Bull OB (active)</span></div>
+      <div class="row"><span><span class="legend-sw" style="background:#ef5350"></span>Bear OB (active)</span></div>
+      <div class="row"><span><span class="legend-sw" style="background:#555"></span>Breaker / below threshold (dim)</span></div>
+    </div>
+    <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:0">
+      <h3 id="trades-title">Backtested Trades</h3>
+      <div style="overflow-y:auto;flex:1">
+        <table>
+          <thead><tr><th>Side</th><th>Entry</th><th>Exit</th><th>Pts</th><th>P&amp;L</th><th>Reason</th></tr></thead>
+          <tbody id="trades-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="status-bar">
+  <span><span class="dot" id="dot-conn"></span><span id="st-conn">connecting...</span></span>
+  <span id="ob-count"></span>
+  <span style="margin-left:auto">Last update: <span id="last-update">—</span></span>
+</div>
+
+<script>
+let _chart, _candle, _obCanvas, _obData = [], _tradeLines = [];
+
+function istToTs(str) {
+    let s = str.replace(' ', 'T');
+    if (!/[+-]\d{2}:\d{2}$/.test(s) && !s.endsWith('Z')) s += '+05:30';
+    return Math.floor(new Date(s).getTime() / 1000);
+}
+
+function hexToRgba(hex, a) {
+    const r = parseInt(hex.slice(1,3),16), g = parseInt(hex.slice(3,5),16), b = parseInt(hex.slice(5,7),16);
+    return `rgba(${r},${g},${b},${a})`;
+}
+
+function initChart() {
+    const el = document.getElementById('chart');
+    _chart = LightweightCharts.createChart(el, {
+        layout: { background: { color: '#131722' }, textColor: '#d1d4dc' },
+        grid: { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } },
+        timeScale: {
+            timeVisible: true, secondsVisible: false, borderColor: '#2a2e3e',
+            // localization.timeFormatter only affects the crosshair tooltip, NOT the axis
+            // tick labels — those need their own formatter, shifted from UTC to IST (+5:30).
+            tickMarkFormatter: (ts, tickMarkType) => {
+                const d = new Date((ts + 19800) * 1000);
+                const HH = String(d.getUTCHours()).padStart(2, '0');
+                const MM = String(d.getUTCMinutes()).padStart(2, '0');
+                if (tickMarkType >= 2) {  // DayOfMonth(2) / Month(3) / Year(4) — show date, not time
+                    const dd  = String(d.getUTCDate()).padStart(2, '0');
+                    const mon = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()];
+                    return `${dd} ${mon}`;
+                }
+                return `${HH}:${MM}`;
+            },
+        },
+        rightPriceScale: { borderColor: '#2a2e3e' },
+        crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+        localization: {
+            timeFormatter: ts => {
+                const d = new Date((ts + 19800) * 1000);
+                const HH = String(d.getUTCHours()).padStart(2, '0');
+                const MM = String(d.getUTCMinutes()).padStart(2, '0');
+                return `${HH}:${MM}`;
+            },
+            dateFormatter: ts => {
+                const d = new Date((ts + 19800) * 1000);
+                const dd  = String(d.getUTCDate()).padStart(2, '0');
+                const mon = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()];
+                return `${dd} ${mon}`;
+            },
+        },
+    });
+    _candle = _chart.addCandlestickSeries({
+        upColor:'#26a69a', downColor:'#ef5350',
+        borderUpColor:'#26a69a', borderDownColor:'#ef5350',
+        wickUpColor:'#26a69a', wickDownColor:'#ef5350',
+    });
+
+    _obCanvas = document.createElement('canvas');
+    _obCanvas.style.cssText = 'position:absolute;top:0;left:0;pointer-events:none;z-index:2;';
+    el.appendChild(_obCanvas);
+
+    const redraw = () => {
+        _obCanvas.width  = el.clientWidth;
+        _obCanvas.height = el.clientHeight;
+        drawOverlay();
+    };
+    _chart.timeScale().subscribeVisibleLogicalRangeChange(redraw);
+    new ResizeObserver(redraw).observe(el);
+}
+
+function drawOverlay() {
+    if (!_obCanvas || !_chart || !_candle) return;
+    const ctx = _obCanvas.getContext('2d');
+    ctx.clearRect(0, 0, _obCanvas.width, _obCanvas.height);
+
+    // Order block zones
+    _obData.forEach(({ obs, color }) => obs.forEach(o => {
+        try {
+            const x0 = _chart.timeScale().timeToCoordinate(istToTs(o.start_time));
+            const x1 = _chart.timeScale().timeToCoordinate(istToTs(o.end_time));
+            const y0 = _candle.priceToCoordinate(o.top);
+            const y1 = _candle.priceToCoordinate(o.bottom);
+            if (x0 == null || x1 == null || y0 == null || y1 == null) return;
+            const dim = o.breaker || !o.active;
+            ctx.fillStyle   = dim ? 'rgba(128,128,128,0.06)' : hexToRgba(color, 0.14);
+            ctx.strokeStyle = dim ? '#555' : color;
+            ctx.lineWidth   = 1;
+            ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+            ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+        } catch(e) {}
+    }));
+
+    // Trade position boxes — TradingView "Long/Short Position"-style visual: a box
+    // spanning entry->exit time, entry->exit price, colored green (win) / red (loss).
+    // Only meaningful for backtest trades, since those entry/exit prices are index
+    // levels (same scale as the chart) — live paper trades are option premiums.
+    _tradeLines.forEach(t => {
+        try {
+            const x0 = _chart.timeScale().timeToCoordinate(istToTs(t.entry_time));
+            const x1 = _chart.timeScale().timeToCoordinate(istToTs(t.exit_time));
+            const yE = _candle.priceToCoordinate(t.entry_price);
+            const yX = _candle.priceToCoordinate(t.exit_price);
+            if (x0 == null || x1 == null || yE == null || yX == null) return;
+            const color = t.win ? '#26a69a' : '#ef5350';
+            ctx.fillStyle = hexToRgba(color, 0.18);
+            ctx.fillRect(x0, Math.min(yE, yX), Math.max(x1 - x0, 1), Math.abs(yX - yE) || 1);
+            ctx.strokeStyle = color; ctx.lineWidth = 1.4;
+            ctx.strokeRect(x0, Math.min(yE, yX), Math.max(x1 - x0, 1), Math.abs(yX - yE) || 1);
+            // Entry reference line (dashed)
+            ctx.setLineDash([3, 3]);
+            ctx.strokeStyle = '#d1d4dc'; ctx.lineWidth = 1;
+            ctx.beginPath(); ctx.moveTo(x0, yE); ctx.lineTo(x1, yE); ctx.stroke();
+            ctx.setLineDash([]);
+            // Label: side + pts captured
+            ctx.fillStyle = color; ctx.font = '11px -apple-system,sans-serif';
+            const label = `${t.side} ${t.pts >= 0 ? '+' : ''}${t.pts.toFixed(1)} pts`;
+            ctx.fillText(label, x1 + 4, yX + 4);
+        } catch(e) {}
+    });
+}
+
+async function fetchData() {
+    const sym = document.getElementById('sel-symbol').value;
+    const source = document.getElementById('sel-source').value;
+    const tradesUrl = source === 'backtest' ? `/api/backtest?symbol=${sym}&days=30` : `/api/trades?symbol=${sym}`;
+    // Chart must cover the same window as the trades shown, or older trades have no
+    // matching candle to anchor their position box to (timeToCoordinate returns null).
+    const candDays = source === 'backtest' ? 30 : 15;
+    document.getElementById('trades-title').textContent = source === 'backtest' ? 'Backtested Trades (30d)' : 'Live Paper Trades';
+    try {
+        const [candRes, stateRes, tradesRes] = await Promise.all([
+            fetch(`/api/candles?symbol=${sym}&days=${candDays}`),
+            fetch('/api/state'),
+            fetch(tradesUrl),
+        ]);
+        const cand = await candRes.json();
+        const state = await stateRes.json();
+        const tradesResp = await tradesRes.json();
+        if (cand.error) { setConn(false, cand.error); return; }
+        setConn(true);
+        const trades = source === 'backtest' ? (tradesResp.trades || []) : (tradesResp || []);
+        renderChart(cand, trades, source);
+        renderActivePosition(state, sym);
+        renderTrades(trades);
+        document.getElementById('ob-count').textContent =
+            `Bull OBs: ${cand.bulls.length} (active: ${cand.bulls.filter(o=>o.active).length})  ·  ` +
+            `Bear OBs: ${cand.bears.length} (active: ${cand.bears.filter(o=>o.active).length})  ·  ` +
+            `min zone/ATR: ${cand.min_zone_atr_ratio}`;
+        document.getElementById('bt-summary').textContent = (source === 'backtest' && tradesResp.summary) ?
+            `${tradesResp.summary.count} trades · ${tradesResp.summary.win_rate}% win · ${tradesResp.summary.total_pts} pts captured · ~₹${tradesResp.summary.total_pnl_est_rs}` : '';
+        document.getElementById('last-update').textContent =
+            new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
+    } catch(e) {
+        setConn(false, e.message);
+    }
+}
+
+function setConn(ok, msg='') {
+    document.getElementById('dot-conn').className = 'dot ' + (ok ? 'green' : 'red');
+    document.getElementById('st-conn').textContent = ok ? 'live' : ('error: ' + msg.slice(0,60));
+}
+
+function onSymbolChange() { fetchData(); }
+
+function renderChart(d, trades, source) {
+    if (!_chart) initChart();
+    const prevRange = _chart.timeScale().getVisibleLogicalRange();
+
+    const seen = new Set();
+    const candles = d.time
+        .map((t, i) => ({ time: istToTs(t), open: d.open[i], high: d.high[i], low: d.low[i], close: d.close[i] }))
+        .filter(c => { if (seen.has(c.time) || c.open == null) return false; seen.add(c.time); return true; })
+        .sort((a, b) => a.time - b.time);
+    _candle.setData(candles);
+
+    // Entry/exit arrow markers — time-anchored, work for either trade source.
+    const markers = [];
+    (trades || []).forEach(t => {
+        if (t.entry_time) {
+            markers.push({
+                time: istToTs(t.entry_time),
+                position: t.side === 'CE' ? 'belowBar' : 'aboveBar',
+                color: t.side === 'CE' ? '#26a69a' : '#ef5350',
+                shape: t.side === 'CE' ? 'arrowUp' : 'arrowDown',
+                text: `${t.side} entry`,
+            });
+        }
+        if (t.exit_time) {
+            const win = (t.pts ?? 0) > 0;
+            markers.push({
+                time: istToTs(t.exit_time),
+                position: t.side === 'CE' ? 'aboveBar' : 'belowBar',
+                color: win ? '#26a69a' : '#ef5350',
+                shape: 'circle',
+                text: `exit ${t.pts != null ? t.pts.toFixed(1) : ''}`,
+            });
+        }
+    });
+    const mSeen = new Set();
+    const pendingMarkers = markers
+        .filter(m => { const k = `${m.time}_${m.shape}_${m.color}`; if (mSeen.has(k)) return false; mSeen.add(k); return true; })
+        .sort((a, b) => a.time - b.time);
+    _candle.setMarkers(pendingMarkers);
+
+    _obData = [
+        { obs: d.bulls || [], color: '#26a69a' },
+        { obs: d.bears || [], color: '#ef5350' },
+    ];
+    // Position boxes only make sense for backtest trades — those entry/exit prices
+    // are index levels (same scale as the chart); live paper trades are option premiums.
+    _tradeLines = source === 'backtest' ? (trades || []).map(t => ({
+        entry_time: t.entry_time, exit_time: t.exit_time,
+        entry_price: t.entry_price, exit_price: t.exit_price,
+        side: t.side, pts: t.pts, win: (t.pts ?? 0) > 0,
+    })) : [];
+    if (prevRange) _chart.timeScale().setVisibleLogicalRange(prevRange);
+    drawOverlay();
+}
+
+function renderActivePosition(state, sym) {
+    const el = document.getElementById('active-pos');
+    const s = (state || {})[sym];
+    if (!s || (!s.Buy && !s.Sell)) {
+        el.innerHTML = `<div class="row"><span class="lbl">No open position</span></div>`;
+        return;
+    }
+    const side = s.Buy ? 'CE (BUY)' : 'PE (SELL)';
+    const entry = s.Buy ? s.CE_entry_price : s.PE_entry_price;
+    const stop  = s.Buy ? s.CE_stop_loss   : s.PE_stop_loss;
+    const qty   = s.Buy ? s.CE_qty         : s.PE_qty;
+    el.innerHTML = `
+        <div class="row"><span class="lbl">Side</span><span class="val">${side}</span></div>
+        <div class="row"><span class="lbl">Entry</span><span class="val">${entry ?? '—'}</span></div>
+        <div class="row"><span class="lbl">Stop (OB invalidation)</span><span class="val red">${stop ?? '—'}</span></div>
+        <div class="row"><span class="lbl">Qty</span><span class="val">${qty ?? '—'}</span></div>
+    `;
+}
+
+function renderTrades(trades) {
+    const tbody = document.getElementById('trades-body');
+    if (!trades || !trades.length) {
+        tbody.innerHTML = `<tr><td colspan="6" class="lbl">No closed trades yet</td></tr>`;
+        return;
+    }
+    const rows = trades.slice().reverse().slice(0, 50).map(t => {
+        const win = (t.pts ?? 0) > 0;
+        return `<tr class="${win ? 'win' : 'loss'}">
+            <td>${t.side ?? ''}</td>
+            <td>${t.entry_price ?? ''}</td>
+            <td>${t.exit_price ?? ''}</td>
+            <td class="pts">${t.pts ?? ''}</td>
+            <td class="pts">${t.pnl_rs ?? t.pnl_est_rs ?? ''}</td>
+            <td>${(t.reason ?? '').toString().slice(0, 24)}</td>
+        </tr>`;
+    });
+    tbody.innerHTML = rows.join('');
+}
+
+fetchData();
+setInterval(fetchData, 15000);
+</script>
+</body>
+</html>

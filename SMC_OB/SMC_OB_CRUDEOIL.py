@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import csv
 import time
 import datetime
 import logging
@@ -16,8 +17,17 @@ from ip_update_windows import ensure_ip_whitelisted
 
 IST = pytz.timezone("Asia/Kolkata")
 
+PAPER_TRADING = True  # forward-test: real live MCX prices, simulated fills, NEVER
+                       # calls kite.place_order. This strategy has ONLY been validated
+                       # on NIFTY (5m, zone/ATR>=1.5) — it has never been backtested on
+                       # Crude Oil. Keep this True until you've watched paper trades in
+                       # pure_smc_ob_crudeoil_paper_trades.csv for a while and backtested
+                       # crude oil specifically. Set False only when you're ready to risk
+                       # real money on an unvalidated instrument.
+_suffix = "_paper" if PAPER_TRADING else ""
+
 # ---------------- logging ----------------
-LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pure_smc_ob_nifty_trades.log")
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"pure_smc_ob_crudeoil{_suffix}_trades.log")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(message)s",
@@ -27,50 +37,49 @@ logging.basicConfig(
         logging.FileHandler(LOG_PATH, encoding="utf-8"),
     ],
 )
-log = logging.getLogger("pure_smc_ob_nifty")
+log = logging.getLogger(f"pure_smc_ob_crudeoil{_suffix}")
 
 """
-pure_smc_ob_NIFTY.py — Live bot for the backtested "pure SMC Order Block" strategy.
-NO EMA, NO SuperTrend, NO RSI — entry/exit driven only by 5m order-block structure:
-  Entry : retest of the nearest unmitigated, non-weak order block (Buy CE on bull OB
-          retest, Buy PE on bear OB retest). "Weak" = zone height < MIN_ZONE_ATR_RATIO
-          x ATR at the time the zone formed — too small to be a real displacement.
-  Stop  : OB invalidated (price breaches the far side of the zone) — fixed at entry,
-          does not trail
+pure_smc_ob_CRUDEOIL.py — Same "pure SMC Order Block" strategy as pure_smc_ob_NIFTY.py,
+ported to MCX Crude Oil. NO EMA, NO SuperTrend, NO RSI:
+  Entry : retest of the nearest unmitigated, non-weak order block on the Crude Oil
+          FUTURE's own 5m chart (there is no Crude Oil "index" — the future itself is
+          the live underlying, and unlike NIFTY's index it carries real traded volume)
+  Stop  : OB invalidated (zone breached) — fixed at entry, does not trail
   Target: nearest opposite-side order block (recomputed live every cycle)
-  EOD   : square-off at 15:00
-Backtest (30 days, NIFTY, 5m):
-  no filter            : 44 trades, 50.0% win rate, +980 pts,  ~Rs 28,676 est P&L
-  MIN_ZONE_ATR_RATIO=1.5: 14 trades, 71.4% win rate, +981 pts,  ~Rs 28,683 est P&L
-  (same total profit, a third of the trades, much higher win rate — small sample,
-  watch it live)
--> see backtest_pure_smc_ob.py --zone-size / backtest_pure_smc_ob_5minute_*.csv
+  EOD   : square-off near MCX session close
 
-This bot persists its position state to disk (STATE_PATH) and reconciles against
-kite.positions() on every startup, so a restart/crash mid-trade does not orphan an
-open position the way 9-13Anlge_NIFTY.py did (see nifty_913angle_trades.log, 2026-06-19).
+UNVALIDATED: this exact config (MIN_ZONE_ATR_RATIO=1.5, session window, lot caps) is
+carried over from the NIFTY backtest results, not from any Crude Oil backtest — Crude
+Oil's volatility/liquidity profile is different and has not been tested at all.
+PAPER_TRADING defaults True for that reason. Same position-state persistence +
+broker-reconciliation pattern as pure_smc_ob_NIFTY.py.
 """
 
 # ---------------- CONFIG ----------------
+EXCHANGE = "MCX"
+SYMBOL_NAME = "CRUDEOIL"
 STRIKE_STEP = 50
 HISTORY_DAYS = 15
 MASTER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kite_instrument_master.csv")
 MASTER_MAX_AGE_DAYS = 3
 CAPITAL_CAP_THRESHOLD = 500000
-MAX_LOTS_AFTER_CAP = 20
+MAX_LOTS_AFTER_CAP = 5     # placeholder — crude oil notional/lot is much larger than NIFTY options, review before going live
 ORDER_STATUS_RETRIES = 5
 ORDER_STATUS_DELAY = 1
-NIFTY_ALLOWED_WEEKDAYS = {0, 3, 4}   # Mon, Thu, Fri — same expiry-risk gate as 9-13Anlge_NIFTY.py
 LIMIT_OFFSET_PTS = 1
-MIN_ZONE_ATR_RATIO = 1.5   # backtest sweep: best win-rate/profit tradeoff (--zone-size)
-STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pure_smc_ob_nifty_state.json")
+MIN_ZONE_ATR_RATIO = 1.5   # carried over from the NIFTY sweep — NOT validated on crude oil
+# Shared across all pure_smc_ob_*.py bots (NIFTY/BANKNIFTY/SENSEX/CRUDEOIL) — each bot
+# only reads/writes its own SYMBOL_NAME key, read-merge-write so they don't clobber
+# each other's state when run as separate processes.
+SHARED_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"pure_smc_ob{_suffix}_state.json")
+PAPER_TRADES_CSV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pure_smc_ob_crudeoil_paper_trades.csv")
 
-SYMBOL_NAME = "NIFTY"
-TRADINGSYMBOL = "NIFTY 50"
-
-start_time = datetime.time(9, 20)
-end_time = datetime.time(15, 30)
-eod_exit_time = datetime.time(15, 0)
+# MCX crude oil trades ~09:00-23:30 IST. Kept conservative/buffered — verify against the
+# actual exchange calendar (DST shifts US session close an hour part of the year).
+start_time = datetime.time(9, 0)
+end_time = datetime.time(23, 15)
+eod_exit_time = datetime.time(23, 0)
 
 # trade state
 Buy = False
@@ -81,58 +90,105 @@ CE_qty = 0
 PE_qty = 0
 CE_stop_loss = 0
 PE_stop_loss = 0
+CE_entry_price = None
+PE_entry_price = None
+CE_entry_time = None
+PE_entry_time = None
 
 kite = initialize_kite_session()
 _instrument_tokens = {}
 master_df = pd.DataFrame()
 
 # ---------------- state persistence / crash recovery ----------------
+def _load_shared_state():
+    if not os.path.exists(SHARED_STATE_PATH):
+        return {}
+    try:
+        with open(SHARED_STATE_PATH) as f:
+            return json.load(f)
+    except Exception as e:
+        log.error(f"Failed to read shared state file: {e}")
+        return {}
+
 def save_state():
-    state = {
+    all_state = _load_shared_state()
+    all_state[SYMBOL_NAME] = {
         "date": datetime.date.today().isoformat(),
         "Buy": Buy, "Sell": Sell,
         "CE_Existing_trade": CE_Existing_trade, "PE_Existing_trade": PE_Existing_trade,
         "CE_qty": CE_qty, "PE_qty": PE_qty,
         "CE_stop_loss": CE_stop_loss, "PE_stop_loss": PE_stop_loss,
+        "CE_entry_price": CE_entry_price, "PE_entry_price": PE_entry_price,
+        "CE_entry_time": CE_entry_time, "PE_entry_time": PE_entry_time,
     }
     try:
-        with open(STATE_PATH, "w") as f:
-            json.dump(state, f)
+        with open(SHARED_STATE_PATH, "w") as f:
+            json.dump(all_state, f, indent=2)
     except Exception as e:
-        log.error(f"Failed to save state: {e}")
+        log.error(f"Failed to save shared state: {e}")
+
+def log_completed_trade(side, entry_time, entry_price, exit_time, exit_price, qty, reason):
+    pts = (exit_price - entry_price) if side == "CE" else (entry_price - exit_price)
+    pnl_rs = round(pts * qty, 2)
+    row = {
+        "mode": "PAPER" if PAPER_TRADING else "LIVE", "side": side,
+        "entry_time": entry_time, "entry_price": entry_price,
+        "exit_time": exit_time, "exit_price": exit_price, "qty": qty,
+        "pts": round(pts, 2), "pnl_rs": pnl_rs, "reason": reason,
+    }
+    file_exists = os.path.exists(PAPER_TRADES_CSV)
+    try:
+        with open(PAPER_TRADES_CSV, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(row)
+    except Exception as e:
+        log.error(f"Failed to log completed trade to CSV: {e}")
+    log.info(f"📊 TRADE CLOSED {side}: entry={entry_price} exit={exit_price} qty={qty} "
+             f"pts={pts:.2f} pnl_rs={pnl_rs:.2f} reason={reason}")
 
 def _get_broker_open_position(tradingsymbol):
-    """Returns (qty, avg_price) for an open NFO position matching tradingsymbol, or None."""
     try:
         for p in kite.positions().get("net", []):
-            if p.get("tradingsymbol") == tradingsymbol and p.get("exchange") == "NFO" and p.get("quantity", 0) > 0:
+            if p.get("tradingsymbol") == tradingsymbol and p.get("exchange") == EXCHANGE and p.get("quantity", 0) > 0:
                 return int(p["quantity"]), float(p.get("average_price") or p.get("buy_price") or 0)
     except Exception as e:
         log.error(f"Error reading broker positions: {e}")
     return None
 
 def reconcile_state_on_startup():
-    """Load saved state (if same-day) and verify against the broker's live positions.
-    If the broker shows an open NIFTY option position with no matching saved state
-    (bot crashed/restarted mid-trade), reconstruct minimal tracking so exits resume
-    managing it instead of leaving it orphaned."""
+    """Same pattern as pure_smc_ob_NIFTY.py: load saved state, verify against broker
+    positions (skipped entirely in PAPER_TRADING since there's no real position to check)."""
     global Buy, Sell, CE_Existing_trade, PE_Existing_trade, CE_qty, PE_qty, CE_stop_loss, PE_stop_loss
+    global CE_entry_price, PE_entry_price, CE_entry_time, PE_entry_time
 
-    saved = {}
-    if os.path.exists(STATE_PATH):
-        try:
-            with open(STATE_PATH) as f:
-                saved = json.load(f)
-        except Exception as e:
-            log.error(f"Failed to read state file: {e}")
+    saved = _load_shared_state().get(SYMBOL_NAME, {})
     same_day = saved.get("date") == datetime.date.today().isoformat()
+
+    if PAPER_TRADING:
+        if same_day and saved.get("CE_Existing_trade"):
+            Buy, CE_Existing_trade, CE_qty = True, saved["CE_Existing_trade"], saved.get("CE_qty", 0)
+            CE_stop_loss = saved.get("CE_stop_loss", 0)
+            CE_entry_price, CE_entry_time = saved.get("CE_entry_price"), saved.get("CE_entry_time")
+            log.warning(f"[PAPER] Recovered CE position from state file: {CE_Existing_trade} qty={CE_qty}")
+        if same_day and saved.get("PE_Existing_trade"):
+            Sell, PE_Existing_trade, PE_qty = True, saved["PE_Existing_trade"], saved.get("PE_qty", 0)
+            PE_stop_loss = saved.get("PE_stop_loss", 0)
+            PE_entry_price, PE_entry_time = saved.get("PE_entry_price"), saved.get("PE_entry_time")
+            log.warning(f"[PAPER] Recovered PE position from state file: {PE_Existing_trade} qty={PE_qty}")
+        if not Buy and not Sell:
+            log.info("[PAPER] No open paper position recovered at startup — starting flat.")
+        save_state()
+        return
 
     if same_day and saved.get("CE_Existing_trade"):
         bp = _get_broker_open_position(saved["CE_Existing_trade"])
         if bp:
             Buy, CE_Existing_trade, CE_qty, CE_stop_loss = True, saved["CE_Existing_trade"], bp[0], saved.get("CE_stop_loss", 0)
-            log.warning(f"Recovered CE position from state file, confirmed open at broker: "
-                        f"{CE_Existing_trade} qty={CE_qty}")
+            CE_entry_price = saved.get("CE_entry_price") or bp[1]
+            CE_entry_time = saved.get("CE_entry_time")
+            log.warning(f"Recovered CE position from state file, confirmed open at broker: {CE_Existing_trade} qty={CE_qty}")
         else:
             log.warning(f"State file had CE_Existing_trade={saved['CE_Existing_trade']} but broker shows it closed — clearing.")
 
@@ -140,26 +196,25 @@ def reconcile_state_on_startup():
         bp = _get_broker_open_position(saved["PE_Existing_trade"])
         if bp:
             Sell, PE_Existing_trade, PE_qty, PE_stop_loss = True, saved["PE_Existing_trade"], bp[0], saved.get("PE_stop_loss", 0)
-            log.warning(f"Recovered PE position from state file, confirmed open at broker: "
-                        f"{PE_Existing_trade} qty={PE_qty}")
+            PE_entry_price = saved.get("PE_entry_price") or bp[1]
+            PE_entry_time = saved.get("PE_entry_time")
+            log.warning(f"Recovered PE position from state file, confirmed open at broker: {PE_Existing_trade} qty={PE_qty}")
         else:
             log.warning(f"State file had PE_Existing_trade={saved['PE_Existing_trade']} but broker shows it closed — clearing.")
 
-    # Reverse direction: broker has an open NIFTY option position we have NO record of at all
-    # (e.g. state file missing/corrupt, or state was from a previous day but position is today's).
     if not CE_Existing_trade and not PE_Existing_trade:
         try:
             for p in kite.positions().get("net", []):
                 ts = p.get("tradingsymbol", "")
-                if p.get("exchange") == "NFO" and p.get("quantity", 0) > 0 and ts.startswith("NIFTY") \
+                if p.get("exchange") == EXCHANGE and p.get("quantity", 0) > 0 and ts.startswith(SYMBOL_NAME) \
                         and (ts.endswith("CE") or ts.endswith("PE")):
                     qty, avg_price = int(p["quantity"]), float(p.get("average_price") or 0)
                     if ts.endswith("CE"):
-                        Buy, CE_Existing_trade, CE_qty = True, ts, qty
+                        Buy, CE_Existing_trade, CE_qty, CE_entry_price = True, ts, qty, avg_price
                         log.error(f"⚠️ Found UNTRACKED open broker position {ts} qty={qty} avg={avg_price} "
                                   f"with no matching state — adopting it (stop loss will be set fresh from current OB structure).")
                     else:
-                        Sell, PE_Existing_trade, PE_qty = True, ts, qty
+                        Sell, PE_Existing_trade, PE_qty, PE_entry_price = True, ts, qty, avg_price
                         log.error(f"⚠️ Found UNTRACKED open broker position {ts} qty={qty} avg={avg_price} "
                                   f"with no matching state — adopting it (stop loss will be set fresh from current OB structure).")
         except Exception as e:
@@ -169,7 +224,7 @@ def reconcile_state_on_startup():
         log.info("No open position recovered at startup — starting flat.")
     save_state()
 
-# ---------------- helper functions (mirrors 9-13Anlge_NIFTY.py) ----------------
+# ---------------- helper functions ----------------
 def calculate_strike(last_price, option_type="ATM", step=STRIKE_STEP):
     try:
         last_price = float(last_price)
@@ -200,7 +255,7 @@ def get_order_status(order_id, retries=ORDER_STATUS_RETRIES, delay=ORDER_STATUS_
 def _send_order(tradingsymbol, qty, transaction_type, order_type, limit_price):
     try:
         return kite.place_order(
-            tradingsymbol=tradingsymbol, exchange="NFO",
+            tradingsymbol=tradingsymbol, exchange=EXCHANGE,
             transaction_type=transaction_type,
             quantity=qty, order_type=order_type,
             product=kite.PRODUCT_NRML, variety=kite.VARIETY_REGULAR, price=limit_price)
@@ -209,14 +264,22 @@ def _send_order(tradingsymbol, qty, transaction_type, order_type, limit_price):
         log.info("Refreshing Kite developer-portal IP whitelist and retrying once...")
         ensure_ip_whitelisted()
         return kite.place_order(
-            tradingsymbol=tradingsymbol, exchange="NFO",
+            tradingsymbol=tradingsymbol, exchange=EXCHANGE,
             transaction_type=transaction_type,
             quantity=qty, order_type=order_type,
             product=kite.PRODUCT_NRML, variety=kite.VARIETY_REGULAR, price=limit_price)
 
 def buy_order(tradingsymbol, qty):
+    """Returns (success, fill_price). In PAPER_TRADING mode, fetches the real live LTP
+    and simulates an instant fill — no order is ever sent to the broker."""
     try:
         ltp = get_ltp(tradingsymbol)
+        if PAPER_TRADING:
+            if ltp:
+                log.info(f"📝 PAPER BUY {tradingsymbol} qty={qty} @ {ltp} (live LTP, no real order placed)")
+                return True, ltp
+            log.error(f"PAPER BUY skipped for {tradingsymbol}: no live LTP available")
+            return False, None
         if ltp:
             order_type, limit_price = kite.ORDER_TYPE_LIMIT, round(ltp + LIMIT_OFFSET_PTS, 1)
         else:
@@ -226,16 +289,24 @@ def buy_order(tradingsymbol, qty):
         status, status_message = get_order_status(oid)
         if status == "COMPLETE":
             log.info(f"✅ BUY order {oid} COMPLETE for {tradingsymbol} qty={qty}")
-            return True
+            return True, limit_price
         log.error(f"❌ BUY order {oid} for {tradingsymbol} not filled -> status={status} {status_message or ''}")
-        return False
+        return False, None
     except Exception as e:
         log.error(f"Buy order failed for {tradingsymbol}: {e}")
-        return False
+        return False, None
 
 def sell_order(tradingsymbol, qty):
+    """Returns (success, fill_price). In PAPER_TRADING mode, fetches the real live LTP
+    and simulates an instant fill — no order is ever sent to the broker."""
     try:
         ltp = get_ltp(tradingsymbol)
+        if PAPER_TRADING:
+            if ltp:
+                log.info(f"📝 PAPER SELL {tradingsymbol} qty={qty} @ {ltp} (live LTP, no real order placed)")
+                return True, ltp
+            log.error(f"PAPER SELL skipped for {tradingsymbol}: no live LTP available")
+            return False, None
         if ltp:
             order_type, limit_price = kite.ORDER_TYPE_LIMIT, round(ltp - LIMIT_OFFSET_PTS, 1)
         else:
@@ -245,16 +316,16 @@ def sell_order(tradingsymbol, qty):
         status, status_message = get_order_status(oid)
         if status == "COMPLETE":
             log.info(f"✅ SELL order {oid} COMPLETE for {tradingsymbol} qty={qty}")
-            return True
+            return True, limit_price
         log.error(f"❌ SELL order {oid} for {tradingsymbol} not filled -> status={status} {status_message or ''}")
-        return False
+        return False, None
     except Exception as e:
         log.error(f"Sell order failed for {tradingsymbol}: {e}")
-        return False
+        return False, None
 
 def get_available_funds():
     try:
-        return float(kite.margins("equity")["available"]["live_balance"])
+        return float(kite.margins("commodity")["available"]["live_balance"])
     except Exception as e:
         log.error(f"Error fetching funds: {e}")
         return 0.0
@@ -284,10 +355,26 @@ def load_master():
         log.error(f"Error loading instrument master: {e}")
         return pd.DataFrame()
 
-def get_nearest_expiry(symbol_name):
+def resolve_current_future():
+    """Returns (tradingsymbol, instrument_token, lot_size, expiry) for the nearest-expiry
+    Crude Oil future — re-resolved each cycle so contract rollovers are handled automatically."""
     if master_df.empty:
         return None
-    rows = master_df[(master_df['name'] == symbol_name) & (master_df['segment'] == 'NFO-OPT')].copy()
+    rows = master_df[(master_df['name'] == SYMBOL_NAME) & (master_df['segment'] == 'MCX-FUT')].copy()
+    if rows.empty:
+        return None
+    rows['expiry'] = pd.to_datetime(rows['expiry']).dt.date
+    today = datetime.date.today()
+    rows = rows[rows['expiry'] >= today]
+    if rows.empty:
+        return None
+    row = rows.sort_values('expiry').iloc[0]
+    return row['tradingsymbol'], int(row['instrument_token']), int(row['lot_size']), row['expiry']
+
+def get_nearest_option_expiry():
+    if master_df.empty:
+        return None
+    rows = master_df[(master_df['name'] == SYMBOL_NAME) & (master_df['segment'] == 'MCX-OPT')].copy()
     if rows.empty:
         return None
     rows['expiry'] = pd.to_datetime(rows['expiry']).dt.date
@@ -297,24 +384,26 @@ def get_nearest_expiry(symbol_name):
         return None
     return rows['expiry'].min()
 
-def is_symbol_tradeable(symbol_name):
-    """Entry gate only — exits/position management always run regardless of this."""
+def is_symbol_tradeable():
+    """Entry gate only — exits/position management always run regardless of this.
+    No weekday gate here (unlike NIFTY's Mon/Thu/Fri — that was specifically about
+    NIFTY's weekly Tuesday expiry; crude oil options expire monthly)."""
     today = datetime.date.today()
-    expiry = get_nearest_expiry(symbol_name)
-    if today.weekday() not in NIFTY_ALLOWED_WEEKDAYS:
-        return False, f"NIFTY: not Mon/Thu/Fri ({today.strftime('%A')}) — skipping entries"
+    expiry = get_nearest_option_expiry()
+    if today.weekday() >= 5:
+        return False, "CRUDEOIL: weekend — skipping entries"
     if expiry is not None and today == expiry:
-        return False, "NIFTY: expiry day — skipping entries"
+        return False, "CRUDEOIL: option expiry day — skipping entries"
     return True, None
 
-def get_option_details(symbol_name, strike, option_type):
+def get_option_details(strike, option_type):
     if master_df.empty:
         return None
     rows = master_df[
-        (master_df['name'] == symbol_name) &
+        (master_df['name'] == SYMBOL_NAME) &
         (master_df['instrument_type'] == option_type) &
         (master_df['strike'] == strike) &
-        (master_df['segment'] == 'NFO-OPT')
+        (master_df['segment'] == 'MCX-OPT')
     ].copy()
     if rows.empty:
         return None
@@ -350,7 +439,7 @@ def calculate_dynamic_qty(lot_size, price, available_funds, usable_pct=0.9):
         log.error(f"⚠ Error calculating quantity: {e}")
         return 0
 
-def get_ltp(tradingsymbol, exchange="NFO"):
+def get_ltp(tradingsymbol, exchange=EXCHANGE):
     try:
         key = f"{exchange}:{tradingsymbol}"
         data = kite.ltp([key])
@@ -359,20 +448,8 @@ def get_ltp(tradingsymbol, exchange="NFO"):
         log.error(f"Error fetching LTP: {e}")
         return None
 
-def resolve_token(tradingsymbol):
-    if tradingsymbol not in _instrument_tokens:
-        for inst in kite.instruments("NSE"):
-            if inst["tradingsymbol"] == tradingsymbol:
-                _instrument_tokens[tradingsymbol] = int(inst["instrument_token"])
-                break
-    return _instrument_tokens.get(tradingsymbol)
-
-def get_market_data(tradingsymbol, days=HISTORY_DAYS):
+def get_market_data(token, days=HISTORY_DAYS):
     try:
-        token = resolve_token(tradingsymbol)
-        if not token:
-            log.warning(f"Token not found for {tradingsymbol}")
-            return pd.DataFrame()
         end_dt = datetime.datetime.now(IST)
         start_dt = end_dt - datetime.timedelta(days=days)
         raw = kite.historical_data(token, start_dt, end_dt, "5minute", False, False)
@@ -393,7 +470,7 @@ def get_market_data(tradingsymbol, days=HISTORY_DAYS):
         log.error(f"Error downloading market data: {e}")
         return pd.DataFrame()
 
-# ---------------- order block detection (5m) ----------------
+# ---------------- order block detection (5m) — identical to pure_smc_ob_NIFTY.py ----------------
 def compute_atr(df, period=14):
     hl = df["High"] - df["Low"]
     hc = (df["High"] - df["Close"].shift()).abs()
@@ -490,6 +567,9 @@ def detect_order_blocks(df, swing_length=10, atr_period=10, max_atr_mult=3.5, ma
     return bulls, bears
 
 # ---------------- main loop ----------------
+log.info("=" * 60)
+log.info(f"MODE: {'PAPER (forward-test, NO real orders)' if PAPER_TRADING else 'LIVE (real orders will be placed)'}")
+log.info("=" * 60)
 log.info("Starting trading loop.")
 ensure_master_fresh()
 master_df = load_master()
@@ -504,12 +584,20 @@ try:
         if start_time <= current_time <= end_time:
             time.sleep(1)
             log.info("=" * 60)
-            log.info(f"📌 {SYMBOL_NAME} MARKET DATA ({TRADINGSYMBOL})")
+            log.info(f"📌 {SYMBOL_NAME} MARKET DATA ({EXCHANGE})")
             log.info("=" * 60)
             available_funds = get_available_funds()
             log.info(f"Available Funds: {available_funds}")
 
-            df_5m = get_market_data(TRADINGSYMBOL, days=HISTORY_DAYS)
+            fut = resolve_current_future()
+            if not fut:
+                log.warning("Could not resolve current Crude Oil future contract")
+                time.sleep(5)
+                continue
+            fut_symbol, fut_token, fut_lot_size, fut_expiry = fut
+            log.info(f"Underlying future: {fut_symbol} (expiry {fut_expiry})")
+
+            df_5m = get_market_data(fut_token, days=HISTORY_DAYS)
             if df_5m.empty or len(df_5m) < 15:
                 log.warning(f"Not enough market data for {SYMBOL_NAME}")
                 time.sleep(2)
@@ -522,15 +610,12 @@ try:
             weak_bears = sum(1 for ob in bear_obs if not ob["breaker"] and ob["zone_atr_ratio"] < MIN_ZONE_ATR_RATIO)
             if active_bulls:
                 nb = active_bulls[0]
-                log.info(f"🟩 Nearest Bull OB (5m): top={nb['top']:.2f} bottom={nb['bottom']:.2f} "
-                         f"zone/ATR={nb['zone_atr_ratio']:.2f}")
+                log.info(f"🟩 Nearest Bull OB (5m): top={nb['top']:.2f} bottom={nb['bottom']:.2f} zone/ATR={nb['zone_atr_ratio']:.2f}")
             if active_bears:
                 nb = active_bears[0]
-                log.info(f"🟥 Nearest Bear OB (5m): top={nb['top']:.2f} bottom={nb['bottom']:.2f} "
-                         f"zone/ATR={nb['zone_atr_ratio']:.2f}")
+                log.info(f"🟥 Nearest Bear OB (5m): top={nb['top']:.2f} bottom={nb['bottom']:.2f} zone/ATR={nb['zone_atr_ratio']:.2f}")
             if weak_bulls or weak_bears:
-                log.info(f"⏳ Ignored as weak (zone/ATR < {MIN_ZONE_ATR_RATIO}): "
-                         f"{weak_bulls} bull OB(s), {weak_bears} bear OB(s)")
+                log.info(f"⏳ Ignored as weak (zone/ATR < {MIN_ZONE_ATR_RATIO}): {weak_bulls} bull OB(s), {weak_bears} bear OB(s)")
 
             Close_price = float(df_5m['Close'].iloc[-1])
             High_price = float(df_5m['High'].iloc[-1])
@@ -540,7 +625,7 @@ try:
             bull_ob_below = bool(active_bulls) and active_bulls[0]['top'] < Close_price
             bear_ob_above = bool(active_bears) and active_bears[0]['bottom'] > Close_price
 
-            tradeable, gate_reason = is_symbol_tradeable(SYMBOL_NAME)
+            tradeable, gate_reason = is_symbol_tradeable()
             if not tradeable:
                 log.info(f"⛔ {gate_reason}")
 
@@ -549,8 +634,8 @@ try:
             call_strike = calculate_strike(Close_price, "CALL")
             log.info(f"ATM strike: {atm_strike}  PUT ITM strike: {put_strike}  CALL ITM strike: {call_strike}")
 
-            ce_info = get_option_details(SYMBOL_NAME, call_strike, "CE")
-            pe_info = get_option_details(SYMBOL_NAME, put_strike, "PE")
+            ce_info = get_option_details(call_strike, "CE")
+            pe_info = get_option_details(put_strike, "PE")
             ce_id = ce_info["tradingsymbol"] if ce_info else None
             pe_id = pe_info["tradingsymbol"] if pe_info else None
             log.info(f"CE_id: {ce_id} PE_id: {pe_id}")
@@ -572,11 +657,14 @@ try:
                          f"(top={active_bulls[0]['top']:.2f})" if active_bulls else "CE: ⏳ no active bull OB")
                 if tradeable and ob_touched and not Sell and ce_id and CE_qty_use > 0 and current_time < eod_exit_time:
                     log.info(f"5m bull OB retest (top={active_bulls[0]['top']:.2f}) -> BUY CE")
-                    if buy_order(ce_id, CE_qty_use):
+                    ok, fill_price = buy_order(ce_id, CE_qty_use)
+                    if ok:
                         Buy = True
                         CE_Existing_trade = ce_id
                         CE_qty = CE_qty_use
                         CE_stop_loss = active_bulls[0]['bottom']
+                        CE_entry_price = fill_price
+                        CE_entry_time = now.isoformat()
                         save_state()
                     else:
                         log.error(f"CE entry not confirmed by broker — not marking as in-trade for {ce_id}")
@@ -587,11 +675,14 @@ try:
                          f"(bottom={active_bears[0]['bottom']:.2f})" if active_bears else "PE: ⏳ no active bear OB")
                 if tradeable and ob_touched and not Buy and pe_id and PE_qty_use > 0 and current_time < eod_exit_time:
                     log.info(f"5m bear OB retest (bottom={active_bears[0]['bottom']:.2f}) -> BUY PE")
-                    if buy_order(pe_id, PE_qty_use):
+                    ok, fill_price = buy_order(pe_id, PE_qty_use)
+                    if ok:
                         Sell = True
                         PE_Existing_trade = pe_id
                         PE_qty = PE_qty_use
                         PE_stop_loss = active_bears[0]['top']
+                        PE_entry_price = fill_price
+                        PE_entry_time = now.isoformat()
                         save_state()
                     else:
                         log.error(f"PE entry not confirmed by broker — not marking as in-trade for {pe_id}")
@@ -609,11 +700,16 @@ try:
                     exit_ce, reason = True, f"opposite OB target {CE_target:.2f}"
                 if exit_ce:
                     log.info(f"{reason} -> EXIT CE")
-                    if sell_order(CE_Existing_trade, CE_qty):
+                    ok, exit_fill_price = sell_order(CE_Existing_trade, CE_qty)
+                    if ok:
+                        log_completed_trade("CE", CE_entry_time, CE_entry_price,
+                                             now.isoformat(), exit_fill_price, CE_qty, reason)
                         Buy = False
                         CE_Existing_trade = None
                         CE_qty = 0
                         CE_stop_loss = 0
+                        CE_entry_price = None
+                        CE_entry_time = None
                         save_state()
                     else:
                         log.error(f"CE exit not confirmed by broker — keeping CE_Existing_trade={CE_Existing_trade} qty={CE_qty}, will retry next cycle")
@@ -630,11 +726,16 @@ try:
                     exit_pe, reason = True, f"opposite OB target {PE_target:.2f}"
                 if exit_pe:
                     log.info(f"{reason} -> EXIT PE")
-                    if sell_order(PE_Existing_trade, PE_qty):
+                    ok, exit_fill_price = sell_order(PE_Existing_trade, PE_qty)
+                    if ok:
+                        log_completed_trade("PE", PE_entry_time, PE_entry_price,
+                                             now.isoformat(), exit_fill_price, PE_qty, reason)
                         Sell = False
                         PE_Existing_trade = None
                         PE_qty = 0
                         PE_stop_loss = 0
+                        PE_entry_price = None
+                        PE_entry_time = None
                         save_state()
                     else:
                         log.error(f"PE exit not confirmed by broker — keeping PE_Existing_trade={PE_Existing_trade} qty={PE_qty}, will retry next cycle")
@@ -642,7 +743,7 @@ try:
             time.sleep(2)
 
         else:
-            log.info("Market Closed (outside defined session). Sleeping 60s.")
+            log.info("Outside MCX session window. Sleeping 60s.")
             time.sleep(60)
 
 except KeyboardInterrupt:
