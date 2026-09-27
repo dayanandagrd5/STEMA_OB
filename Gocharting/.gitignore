@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# Secrets / live session (Kite auth)
+.env
+config.json
+Daya_kite.json
+access_token.json
+KIte_P_config.json
+kite_token.json
+access_token_*.json
+*.key
+*.pem
+
+# Secrets / live session (Dhan auth)
+D_DHAN.json
+dhan_token.json
+
+# Secrets / live session (Upstox auth)
+upstox_config.json
+upstox_token.json
+
+# Secrets / live session (dashboards)
+dashboard_config.json
+
+# Browser driver (platform-specific binary, not source)
+msedgedriver.exe
+chromedriver.exe
+
+# Logs
+*.log
+logs/
+
+# Runtime/state (data, not code)
+gocharting_market_data.db
+gocharting_market_data.db-shm
+gocharting_market_data.db-wal
+dhan_scrip_master.csv
+kite_instruments_cache.csv
+upstox_instruments_cache.json
+upstox_option_master_cache.json
