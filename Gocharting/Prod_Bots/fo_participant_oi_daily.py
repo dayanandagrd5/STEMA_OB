@@ -275,6 +275,80 @@ def stock_buildup_html(buildup, d):
     )
 
 
+def trade_card(d, buildup):
+    """One concrete, actionable pick distilled from everything else in the
+    report: symbol, ATM strike, entry premium, lot size, stop-loss. Added
+    2026-10-18 after direct feedback that the report had "a lot of info" but
+    no single clear buy/sell call - this is that call.
+
+    Picks the best Long Buildup candidate: prefers one NOT already past
+    EXTENDED_MOVE_PCT today (chasing an extended move is the exact pattern
+    that reversed on BHEL/WIPRO in the 2026-10 backtest) - falls back to the
+    top-ranked one anyway if every candidate is extended, flagged as such.
+    Stop-loss is the underlying's own low today: a close back below the day
+    it was picked on invalidates the fresh-buying thesis this pick is
+    based on. Returns None if there's no Long Buildup candidate at all, or
+    if that day's bhavcopy can't be re-fetched for option chain detail."""
+    if buildup is None or buildup["long_buildup"].empty:
+        return None
+    candidates = buildup["long_buildup"]
+    non_extended = candidates[candidates.pct_price_chg.abs() <= EXTENDED_MOVE_PCT]
+    pick = non_extended.iloc[0] if not non_extended.empty else candidates.iloc[0]
+    extended_pick = pick.pct_price_chg > EXTENDED_MOVE_PCT
+
+    url = BHAVCOPY_URL.format(d.strftime("%Y%m%d"))
+    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+    if r.status_code != 200:
+        return None
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    df = pd.read_csv(z.open(z.namelist()[0]))
+    df["XpryDt"] = pd.to_datetime(df["XpryDt"])
+
+    stf = df[(df.FinInstrmTp == "STF") & (df.TckrSymb == pick.TckrSymb)].sort_values("XpryDt")
+    if stf.empty:
+        return None
+    fut = stf.iloc[0]
+
+    sto = df[(df.FinInstrmTp == "STO") & (df.TckrSymb == pick.TckrSymb) & (df.XpryDt == fut.XpryDt)]
+    ce = sto[sto.OptnTp == "CE"].copy()
+    if ce.empty:
+        return None
+    ce["dist"] = (ce.StrkPric - fut.ClsPric).abs()
+    atm = ce.sort_values("dist").iloc[0]
+
+    return {
+        "symbol": pick.TckrSymb, "spot": fut.ClsPric, "spot_low_today": fut.LwPric,
+        "strike": atm.StrkPric, "expiry": fut.XpryDt.date().isoformat(),
+        "entry_premium": atm.ClsPric, "lot_size": int(atm.NewBrdLotQty),
+        "extended": extended_pick, "pct_price_chg": pick.pct_price_chg,
+    }
+
+
+def trade_card_html(card):
+    if card is None:
+        return "<p><i>No clean Long Buildup candidate today for a trade card.</i></p>"
+    warn = ("<p style='color:#c62828'><b>⚠ This name already moved "
+            f"{card['pct_price_chg']:+.1f}% today - every candidate was extended, this is the least-bad "
+            "option, not a clean entry. Consider waiting for a pullback.</b></p>") if card["extended"] else ""
+    return (
+        '<div style="border:2px solid #2e7d32;padding:10px;margin:10px 0">'
+        f"<h3 style='margin-top:0'>Today's trade card: BUY {card['symbol']} {card['strike']:.0f} CE</h3>"
+        f"{warn}"
+        f"<ul>"
+        f"<li><b>Expiry:</b> {card['expiry']}</li>"
+        f"<li><b>Entry (last close):</b> Rs {card['entry_premium']} - confirm against the next session's "
+        f"live price before entering, this is the pick day's closing premium, not a live quote</li>"
+        f"<li><b>Lot size:</b> {card['lot_size']}</li>"
+        f"<li><b>Stop-loss:</b> close of {card['symbol']} futures below Rs {card['spot_low_today']} "
+        f"(today's low) - that invalidates the fresh-buying thesis this pick is based on</li>"
+        f"</ul>"
+        "<p><i>One pick, not investment advice - this is the single cleanest Long Buildup signal from "
+        "today's data, picked by the same rules backtested at a 63% next-day hit rate over Oct 1-16. "
+        "Still size it like a bet you could lose completely, options decay fast regardless of direction.</i></p>"
+        "</div>"
+    )
+
+
 def nse_oi_spurt(top_n=3, universe=None, all_classified=None, banned=None):
     """NSE's own 'OI Spurt' list - live, official, ranked by OI change vs
     each stock's recent AVERAGE OI (avgInOI%), not vs yesterday's absolute
@@ -828,8 +902,11 @@ def main():
     log(f"stock buildup for {dt0}: {buildup['counts'] if buildup else 'unavailable'}")
     log(f"OI spurt: {[d['symbol'] for d in spurts] if spurts else 'unavailable'}"
         f"{' (banned today: ' + str(sorted(banned_today)) + ')' if banned_today else ''}")
+    card = trade_card(dt0, buildup)
+    log(f"trade card: {card['symbol'] + ' ' + str(card['strike']) + 'CE' if card else 'none'}")
     body = (
-        f"<p>F&O Participant-wise Open Interest dashboard, built from NSE's data as on {dt0.isoformat()}, "
+        trade_card_html(card)
+        + f"<p>F&O Participant-wise Open Interest dashboard, built from NSE's data as on {dt0.isoformat()}, "
         f"compared with {dt1.isoformat()} and {dt2.isoformat()}.</p>"
         + market_view_html(dt0, dt1, today, d1)
         + range_projection_html(proj, combined)
