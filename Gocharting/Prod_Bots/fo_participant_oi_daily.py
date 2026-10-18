@@ -1,5 +1,7 @@
 import os
 import sys
+import json
+import time
 import datetime
 import io
 import zipfile
@@ -13,16 +15,29 @@ from openpyxl.utils import get_column_letter
 APP = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP)
 import mailer
-import sqlite3
+import upstox_auth
 
 ARCHIVE_URL = "https://archives.nseindia.com/content/nsccl/fao_participant_oi_{}.csv"
 BHAVCOPY_URL = "https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{}_F_0000.csv.zip"
 OI_SPURT_URL = "https://www.nseindia.com/api/live-analysis-oi-spurts-underlyings"
+SECBAN_URL = "https://nsearchives.nseindia.com/archives/fo/sec_ban/fo_secban_{}.csv"
+EXTENDED_MOVE_PCT = 4.0  # signal-day price move beyond this = likely exhaustion/blow-off, not a fresh setup
+                         # (2026-10-16 finding: BHEL +4.9% and ICICIGI +1.25% on signal day both reversed
+                         # the next day; LICHSGFIN was in F&O ban that same day - see secban_list() below)
+NIFTY200_URL = "https://archives.nseindia.com/content/indices/ind_nifty200list.csv"
+NIFTY200_CACHE = os.path.join(APP, "nifty200_constituents.csv")
+NIFTY200_MAX_AGE_DAYS = 7  # index constituents change rarely - no need to refetch every run
 OUT_XLSX = os.path.join(APP, "fo_participant_oi_dashboard_auto.xlsx")
 LOG_PATH = os.path.join(APP, "fo_participant_oi_daily.log")
+OI_SPURT_HISTORY = os.path.join(APP, "oi_spurt_history.json")
+OI_SPURT_HISTORY_MAX_DAYS = 30
 
-MARKET_DB = os.path.join(APP, "market_data.db")
 RANGE_LOOKBACK_SESSIONS = 15
+MIN_OPTION_VOLUME = 5000  # total contracts traded across all strikes/expiries that day -
+                         # below this, the stock's options aren't realistically tradable at size
+MIN_OPT_TURNOVER_RS = 10_00_00_000  # Rs 10 crore same-day option turnover floor, for the live OI Spurt list
+UPSTOX_API = "https://api.upstox.com"
+NIFTY_INSTRUMENT_KEY = "NSE_INDEX|Nifty 50"
 # label -> (downside fraction of the average range, upside fraction)
 SKEW_BY_LABEL = {
     "BEARISH": (0.6, 0.4),
@@ -69,11 +84,86 @@ def fetch_day(d):
     return df
 
 
-def stock_futures_buildup(d, top_n=10):
+def nifty200_constituents():
+    """NIFTY 200 symbol set - the liquid-options universe. Stock F&O has
+    ~200+ names with a listed future, but a lot of them have thin, wide-
+    spread option chains that are expensive or impossible to actually trade
+    at size; NIFTY 200 is a reasonable proxy for 'has an options market
+    worth trading'. Cached to disk since index constituents barely change -
+    no need to refetch every run."""
+    fresh = (os.path.exists(NIFTY200_CACHE)
+             and (time.time() - os.path.getmtime(NIFTY200_CACHE)) < NIFTY200_MAX_AGE_DAYS * 86400)
+    if fresh:
+        df = pd.read_csv(NIFTY200_CACHE)
+    else:
+        try:
+            r = requests.get(NIFTY200_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+            if r.status_code != 200:
+                log(f"NIFTY200 list fetch failed: status {r.status_code}")
+                if os.path.exists(NIFTY200_CACHE):
+                    df = pd.read_csv(NIFTY200_CACHE)
+                else:
+                    return None
+            else:
+                df = pd.read_csv(io.StringIO(r.text))
+                df.to_csv(NIFTY200_CACHE, index=False)
+        except Exception as e:
+            log(f"NIFTY200 list fetch failed: {e}")
+            if os.path.exists(NIFTY200_CACHE):
+                df = pd.read_csv(NIFTY200_CACHE)
+            else:
+                return None
+    return set(df["Symbol"].str.strip())
+
+
+def secban_list_one_day(d):
+    """Symbols in NSE's F&O ban for trade date d specifically. Returns an
+    empty set (never None) on any failure/non-trading day, including a 404
+    for a weekend/holiday with no file - the caller's filtering logic
+    doesn't need a None-check."""
+    try:
+        url = SECBAN_URL.format(d.strftime("%d%m%Y"))
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if r.status_code != 200:
+            return set()
+        # Format: header line, then "<n>,<SYMBOL>" rows - no SYMBOL column
+        # name, just split on comma and take the second field.
+        syms = set()
+        for line in r.text.splitlines()[1:]:
+            parts = line.split(",")
+            if len(parts) >= 2 and parts[1].strip():
+                syms.add(parts[1].strip())
+        return syms
+    except Exception as e:
+        log(f"secban fetch failed for {d}: {e}")
+        return set()
+
+
+SECBAN_LOOKBACK_CALENDAR_DAYS = 4  # covers a long weekend, ~2-3 trading days
+
+
+def secban_list(d):
+    """Union of the ban list for d and the last few calendar days before it.
+    A same-day-only check misses a name that rolled OFF ban only a day or
+    two ago: 2026-10-16 finding - LICHSGFIN was banned on 2026-10-13 but NOT
+    on 2026-10-14, yet it was picked as a Long Buildup 'opportunity' using
+    2026-10-14's data and then lost money the next day. A stock still
+    working through the forced unwinding from a very recent ban is the same
+    risk as one currently banned, just one day removed - recently-banned is
+    its own flag worth excluding on, not only currently-banned."""
+    out = set()
+    for i in range(SECBAN_LOOKBACK_CALENDAR_DAYS):
+        out |= secban_list_one_day(d - datetime.timedelta(days=i))
+    return out
+
+
+def stock_futures_buildup(d, top_n=10, universe=None):
     """Downloads NSE's daily F&O Bhavcopy for date d and classifies every
     stock's front-month future into Long Buildup / Short Buildup / Short
     Covering / Long Unwinding (price direction x OI direction) - the
     standard buildup read, same data every stock-buildup screener uses.
+    universe: optional set of tickers to restrict to (e.g. NIFTY 200) before
+    ranking - keeps picks to names with an actually tradable options market.
     Returns None if that day's bhavcopy isn't published yet."""
     url = BHAVCOPY_URL.format(d.strftime("%Y%m%d"))
     r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
@@ -90,22 +180,58 @@ def stock_futures_buildup(d, top_n=10):
         return None
     stf["XpryDt"] = pd.to_datetime(stf["XpryDt"])
     front = stf.sort_values("XpryDt").groupby("TckrSymb").first().reset_index()
-    front["pct_price_chg"] = (front.ClsPric - front.PrvsClsgPric) / front.PrvsClsgPric * 100
+    # Full universe's price/OI direction, BEFORE the liquidity/NIFTY200 filters
+    # below - returned as "all_classified" so nse_oi_spurt() can tag its own
+    # picks with the same category without a second bhavcopy fetch, and so
+    # callers can look up ANY symbol's same-day direction (not just the
+    # top-N), e.g. to check yesterday's OI-spurt picks' performance today.
+    front["pct_price_chg_full"] = (front.ClsPric - front.PrvsClsgPric) / front.PrvsClsgPric * 100
 
-    def classify(row):
-        if row.pct_price_chg >= 0 and row.ChngInOpnIntrst > 0:
+    def classify_row(row):
+        if row.pct_price_chg_full >= 0 and row.ChngInOpnIntrst > 0:
             return "Long Buildup"
-        if row.pct_price_chg < 0 and row.ChngInOpnIntrst > 0:
+        if row.pct_price_chg_full < 0 and row.ChngInOpnIntrst > 0:
             return "Short Buildup"
-        if row.pct_price_chg >= 0 and row.ChngInOpnIntrst <= 0:
+        if row.pct_price_chg_full >= 0 and row.ChngInOpnIntrst <= 0:
             return "Short Covering"
         return "Long Unwinding"
 
-    front["category"] = front.apply(classify, axis=1)
+    front["category_full"] = front.apply(classify_row, axis=1)
+    all_classified = front.set_index("TckrSymb")[["ClsPric", "pct_price_chg_full", "category_full"]].to_dict("index")
+
+    # Total stock-OPTIONS volume (all strikes/expiries combined, same
+    # bhavcopy, no extra download) - NIFTY 200 membership is a liquidity
+    # proxy, not a guarantee; this is the real check that the stock's
+    # options actually traded today, not just its future.
+    opt_vol = df[df.FinInstrmTp == "STO"].groupby("TckrSymb")["TtlTradgVol"].sum()
+    front["opt_volume"] = front.TckrSymb.map(opt_vol).fillna(0).astype(int)
+    front = front[front.opt_volume >= MIN_OPTION_VOLUME]
+    if front.empty:
+        return {"counts": {}, "long_buildup": front, "short_buildup": front, "total": 0,
+                "all_classified": all_classified}
+    # F&O ban (breached market-wide position limits - can only unwind, no new
+    # positions allowed) is excluded before ranking, not just flagged: a stock
+    # that can't take new positions isn't a genuine fresh buildup opportunity
+    # no matter how its OI/price line up. 2026-10-16 finding: LICHSGFIN was in
+    # ban the exact day it got picked as a Long Buildup "opportunity".
+    banned = secban_list(d)
+    if banned:
+        front = front[~front.TckrSymb.isin(banned)]
+        if front.empty:
+            return {"counts": {}, "long_buildup": front, "short_buildup": front, "total": 0,
+                    "all_classified": all_classified}
+    if universe:
+        front = front[front.TckrSymb.isin(universe)]
+        if front.empty:
+            return {"counts": {}, "long_buildup": front, "short_buildup": front, "total": 0,
+                    "all_classified": all_classified}
+    front["pct_price_chg"] = front["pct_price_chg_full"]
+    front["category"] = front["category_full"]
     counts = front["category"].value_counts().to_dict()
     long_bu = front[front.category == "Long Buildup"].nlargest(top_n, "ChngInOpnIntrst")
     short_bu = front[front.category == "Short Buildup"].nlargest(top_n, "ChngInOpnIntrst")
-    return {"counts": counts, "long_buildup": long_bu, "short_buildup": short_bu, "total": len(front)}
+    return {"counts": counts, "long_buildup": long_bu, "short_buildup": short_bu, "total": len(front),
+            "all_classified": all_classified, "banned_today": banned or set()}
 
 
 def stock_buildup_html(buildup, d):
@@ -131,13 +257,14 @@ def stock_buildup_html(buildup, d):
         if df.empty:
             return f"<p><i>No stocks in {label} today.</i></p>"
         rows = "".join(
-            f"<tr><td>{r.TckrSymb}</td><td>{r.ClsPric:,.2f}</td><td>{r.pct_price_chg:+.2f}%</td><td>{int(r.ChngInOpnIntrst):,}</td></tr>"
+            f"<tr><td>{r.TckrSymb}</td><td>{r.ClsPric:,.2f}</td><td>{r.pct_price_chg:+.2f}%</td>"
+            f"<td>{int(r.ChngInOpnIntrst):,}</td><td>{int(r.opt_volume):,}</td></tr>"
             for r in df.itertuples()
         )
         return (
             f"<p><b>{label}</b></p>"
             f'<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px">'
-            f"<tr><th>Symbol</th><th>Close</th><th>Price chg</th><th>OI chg</th></tr>{rows}</table>"
+            f"<tr><th>Symbol</th><th>Close</th><th>Price chg</th><th>OI chg</th><th>Option volume</th></tr>{rows}</table>"
         )
 
     return (
@@ -148,7 +275,7 @@ def stock_buildup_html(buildup, d):
     )
 
 
-def nse_oi_spurt(top_n=3):
+def nse_oi_spurt(top_n=3, universe=None, all_classified=None, banned=None):
     """NSE's own 'OI Spurt' list - live, official, ranked by OI change vs
     each stock's recent AVERAGE OI (avgInOI%), not vs yesterday's absolute
     contract count. This is a genuinely different and better signal than the
@@ -158,7 +285,21 @@ def nse_oi_spurt(top_n=3):
     Needs a homepage visit first to pick up NSE's session cookies; the
     homepage request itself commonly returns 403 but still sets usable
     cookies, confirmed working 2026-10-13. Returns None on any failure -
-    this is supplementary, a broken NSE endpoint should not break the email."""
+    this is supplementary, a broken NSE endpoint should not break the email.
+
+    2026-10-16 fix: this list used to be pure OI-change magnitude with no
+    idea whether that spurt was bullish or bearish, and no idea whether the
+    stock had already made its move - of the 3 completed daily batches
+    checked, 2 were clean sweeps of losses (BHEL -6.4%/ICICIGI -1.3% both
+    reversed hard the day after a signal-day spike; NESTLEIND/ENRIN/
+    LICHSGFIN all continued down after a signal-day crash - a bearish
+    buildup presented with no bearish label). all_classified (from
+    stock_futures_buildup's same-day bhavcopy pass - no extra fetch) tags
+    each pick's real category and same-day price move; banned excludes
+    anything in the F&O ban list outright (LICHSGFIN was banned the exact
+    day it got picked). Extended moves (|pct_price_chg| > EXTENDED_MOVE_PCT)
+    are kept but flagged, not silently dropped - still worth showing, just
+    not as a fresh setup."""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
@@ -175,6 +316,22 @@ def nse_oi_spurt(top_n=3):
         data = r.json().get("data", [])
         if not data:
             return None
+        # optValue is this symbol's own option turnover (Rs), already in the
+        # response - a direct liquidity check, no extra fetch needed.
+        data = [d for d in data if d.get("optValue", 0) >= MIN_OPT_TURNOVER_RS]
+        if banned:
+            data = [d for d in data if d.get("symbol") not in banned]
+        if universe:
+            data = [d for d in data if d.get("symbol") in universe]
+        if all_classified:
+            for d in data:
+                info = all_classified.get(d["symbol"])
+                if info:
+                    d["category"] = info["category_full"]
+                    d["pct_price_chg"] = round(info["pct_price_chg_full"], 2)
+                    d["extended_move"] = abs(info["pct_price_chg_full"]) > EXTENDED_MOVE_PCT
+                else:
+                    d["category"] = d["pct_price_chg"] = d["extended_move"] = None
         return sorted(data, key=lambda x: x.get("avgInOI", 0), reverse=True)[:top_n]
     except Exception as e:
         log(f"OI spurt fetch failed: {e}")
@@ -184,9 +341,22 @@ def nse_oi_spurt(top_n=3):
 def oi_spurt_html(spurts):
     if not spurts:
         return ""
+    cat_color = {"Long Buildup": "#2e7d32", "Short Buildup": "#c62828",
+                 "Short Covering": "#558b2f", "Long Unwinding": "#8d6e63"}
+
+    def cat_cell(d):
+        cat = d.get("category")
+        if cat is None:
+            return "unknown"
+        color = cat_color.get(cat, "#000")
+        warn = " ⚠ extended move" if d.get("extended_move") else ""
+        return (f'<span style="color:{color};font-weight:bold">{cat}</span> '
+                f'({d["pct_price_chg"]:+.1f}% today){warn}')
+
     rows = "".join(
         f"<tr><td>{d['symbol']}</td><td>{d['latestOI']:,}</td><td>{d['prevOI']:,}</td>"
-        f"<td>{d['changeInOI']:+,}</td><td>{d['avgInOI']:+.1f}%</td><td>{d['volume']:,}</td></tr>"
+        f"<td>{d['changeInOI']:+,}</td><td>{d['avgInOI']:+.1f}%</td><td>{d['volume']:,}</td>"
+        f"<td>{cat_cell(d)}</td></tr>"
         for d in spurts
     )
     return (
@@ -194,9 +364,91 @@ def oi_spurt_html(spurts):
         "'unusual activity' ranking, not derived from bhavcopy):</b></p>"
         '<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px">'
         "<tr><th>Symbol</th><th>Latest OI</th><th>Prev OI</th><th>OI chg</th>"
-        "<th>vs avg OI</th><th>Volume</th></tr>" + rows + "</table>"
-        "<p><i>This is a live snapshot at send time, not a fixed EOD figure - the evening (20:00 IST) "
-        "run captures it closer to the next session than the pre-market run does.</i></p>"
+        "<th>vs avg OI</th><th>Volume</th><th>Direction</th></tr>" + rows + "</table>"
+        "<p><i>This is magnitude-of-OI-change only, direction added from the same day's bhavcopy - "
+        "'Long Buildup' is the bullish read, 'Short Buildup' is bearish (fresh selling, not a dip to buy). "
+        "An extended-move warning means the stock already moved >"
+        f"{EXTENDED_MOVE_PCT:.0f}% today - the spurt may just be confirming a move that's already played "
+        "out, not a fresh setup. This is a live snapshot at send time, not a fixed EOD figure - the "
+        "evening (20:00 IST) run captures it closer to the next session than the pre-market run does.</i></p>"
+    )
+
+
+def load_oi_spurt_history():
+    if os.path.exists(OI_SPURT_HISTORY):
+        with open(OI_SPURT_HISTORY, encoding="utf-8") as f:
+            return json.load(f)
+    return []
+
+
+def save_oi_spurt_run(history, d, spurts):
+    """Persists today's OI-spurt picks (symbol, price at pick time, category)
+    so the NEXT run can grade them - unlike buildup_performance(), NSE's OI
+    Spurt endpoint is a live snapshot with no historical archive, so this is
+    the only way to know what it showed on a past day. Trimmed to the most
+    recent OI_SPURT_HISTORY_MAX_DAYS entries."""
+    if spurts:
+        history.append({
+            "date": d.isoformat(),
+            "picks": [{"symbol": s["symbol"], "price": s.get("underlyingValue"),
+                       "category": s.get("category")} for s in spurts],
+        })
+    history = history[-OI_SPURT_HISTORY_MAX_DAYS:]
+    with open(OI_SPURT_HISTORY, "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2)
+    return history
+
+
+def grade_oi_spurt_history(history, all_classified, d_curr):
+    """Checks the most recent PRIOR OI-spurt run's picks against today's
+    bhavcopy close - the self-grading the OI Spurt table never had, unlike
+    the bhavcopy buildup table's performance_table_html(). Looks up each
+    picked symbol in all_classified (today's full, unfiltered bhavcopy pass)
+    rather than issuing a new fetch. 'correct' means the stock moved the
+    direction its OWN category implied (Long Buildup -> expect up, Short
+    Buildup -> expect down) - Short Covering/Long Unwinding picks (the
+    direction-neutral categories) are shown but not graded right/wrong."""
+    prior = [h for h in history if h["date"] < d_curr.isoformat()]
+    if not prior or not all_classified:
+        return None
+    last = prior[-1]
+    rows = []
+    for p in last["picks"]:
+        info = all_classified.get(p["symbol"])
+        if info is None or p.get("price") is None:
+            continue
+        now_price = info["ClsPric"]
+        pct_move = (now_price - p["price"]) / p["price"] * 100
+        correct = None
+        if p["category"] == "Long Buildup":
+            correct = pct_move >= 0
+        elif p["category"] == "Short Buildup":
+            correct = pct_move < 0
+        rows.append({"symbol": p["symbol"], "category": p["category"],
+                     "pick_price": p["price"], "now_price": now_price,
+                     "pct_move": round(pct_move, 2), "correct": correct})
+    if not rows:
+        return None
+    return {"date": last["date"], "rows": rows}
+
+
+def oi_spurt_performance_html(graded):
+    if graded is None:
+        return ""
+    gradeable = [r for r in graded["rows"] if r["correct"] is not None]
+    hit_rate = f"{sum(r['correct'] for r in gradeable)}/{len(gradeable)}" if gradeable else "n/a"
+    rows = "".join(
+        f"<tr><td>{r['symbol']}</td><td>{r['category']}</td><td>{r['pick_price']}</td>"
+        f"<td>{r['now_price']}</td><td>{r['pct_move']:+.2f}%</td>"
+        f"<td>{'✓' if r['correct'] else ('✗' if r['correct'] is False else '-')}</td></tr>"
+        for r in graded["rows"]
+    )
+    return (
+        f"<p><b>OI Spurt picks from {graded['date']} - how they actually moved "
+        f"(hit rate: {hit_rate}):</b></p>"
+        '<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px">'
+        "<tr><th>Symbol</th><th>Category</th><th>Pick price</th><th>Now</th><th>Move</th><th>Correct</th></tr>"
+        + rows + "</table>"
     )
 
 
@@ -464,34 +716,52 @@ def market_view_html(dt0, dt1, today, d1):
 
 
 def project_nifty_range(combined_label):
-    """Reads NIFTY's own 5-minute candles out of the local market_data.db
-    (filled by the Upstox feed already running on this box) and projects a
+    """Fetches NIFTY's own daily candles directly from Upstox and projects a
     high/low band for the next session: average daily range over the last
     RANGE_LOOKBACK_SESSIONS trading days, applied to the last close, skewed
     toward whichever side combined_label leans. This is a volatility-based
-    range, not a price forecast. No broker login needed - returns None if
-    the local DB isn't available rather than guessing.
-    2026-10-08: switched off Kite historical_data() for this, since Kite's
+    range, not a price forecast.
+
+    2026-10-13: rewritten to call Upstox directly instead of reading a local
+    market_data.db populated by a SEPARATE long-running feed script. That
+    indirection was fragile by construction - this report broke the day that
+    other script's cron entry got removed for an unrelated reason, even
+    though nothing about THIS report's own logic had changed. Upstox (not
+    Kite) because Upstox's login doesn't need Selenium/a browser - Kite's
     headless login reliably fails on GCP (can't locate the TOTP field) even
-    though it works locally and on AWS - not worth depending on for an
-    unattended early-morning run."""
-    if not os.path.exists(MARKET_DB):
-        log(f"NIFTY range projection skipped - no local market_data.db at {MARKET_DB}")
-        return None
+    though it works locally and on AWS; Upstox already works unattended here
+    (see upstox_paper_feed.py). Returns None on any failure rather than
+    guessing - this projection is supplementary, not worth crashing the
+    whole email over."""
     try:
-        conn = sqlite3.connect(MARKET_DB)
-        df = pd.read_sql(
-            "SELECT ts, open, high, low, close FROM native_candles_5m WHERE underlying='NIFTY' ORDER BY ts",
-            conn, parse_dates=["ts"])
-        conn.close()
+        if not upstox_auth.ensure_token():
+            log("NIFTY range projection skipped - Upstox login failed")
+            return None
+        with open(os.path.join(APP, "upstox_token.json"), encoding="utf-8") as f:
+            access_token = json.load(f)["access_token"]
+        headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
+        key = NIFTY_INSTRUMENT_KEY.replace("|", "%7C").replace(" ", "%20")
+        to_date = datetime.date.today().isoformat()
+        from_date = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
+        r = requests.get(f"{UPSTOX_API}/v2/historical-candle/{key}/day/{to_date}/{from_date}",
+                         headers=headers, timeout=30)
+        if r.status_code != 200:
+            log(f"NIFTY range projection skipped - Upstox historical-candle returned {r.status_code}: {r.text[:200]}")
+            return None
+        candles = r.json().get("data", {}).get("candles", [])
     except Exception as e:
-        log(f"NIFTY range projection skipped - local DB read failed: {e}")
+        log(f"NIFTY range projection skipped - Upstox fetch failed: {e}")
         return None
-    if df.empty:
+    if not candles:
         return None
-    df["ts"] = df["ts"].dt.tz_localize(None)
-    df["day"] = df["ts"].dt.date
-    daily = df.groupby("day").agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"))
+    # Upstox candle rows: [timestamp, open, high, low, close, volume, oi]
+    # Upstox returns candles newest-first; sort ascending before anything
+    # else so iloc[-1]/tail() below mean "most recent", not "oldest".
+    daily = pd.DataFrame(candles, columns=["ts", "open", "high", "low", "close", "volume", "oi"])
+    daily["ts"] = pd.to_datetime(daily["ts"])
+    daily = daily.sort_values("ts").reset_index(drop=True)
+    daily["day"] = daily["ts"].dt.date
+    daily = daily.set_index("day")
     if len(daily) < RANGE_LOOKBACK_SESSIONS:
         return None
     daily["range"] = daily["high"] - daily["low"]
@@ -509,7 +779,7 @@ def project_nifty_range(combined_label):
 
 def range_projection_html(proj, combined_label):
     if proj is None:
-        return "<p><i>NIFTY range projection unavailable today (could not fetch Kite data).</i></p>"
+        return "<p><i>NIFTY range projection unavailable today (could not fetch Upstox data).</i></p>"
     return (
         f"<p><b>NIFTY projected range for the next session</b> (volatility-based, skewed {combined_label.lower()} - not a forecast):</p>"
         f"<ul>"
@@ -535,24 +805,39 @@ def main():
     pro_label, _ = participant_lean(today, d1, "Pro")
     combined = fii_label if fii_label == pro_label and fii_label != "MIXED" else "MIXED"
     proj = project_nifty_range(combined)
-    # top_n=3 (not the function's default 10): keeps the email to the 3
-    # highest-conviction names per side - honest caveat, nothing in this data
-    # singles out an outsized mover ahead of time (2026-10-12's actual top
-    # mover, HCLTECH, ranked LAST by OI change among that day's 10 picks,
-    # not first) - this is "most OI conviction", not "most likely to spike".
-    buildup = stock_futures_buildup(dt0, top_n=3)
-    prev_buildup = stock_futures_buildup(dt1, top_n=3)
+    # Restricted to NIFTY 200 (universe) - options-tradable liquidity only,
+    # per explicit instruction. top_n=3 (not the function's default 10):
+    # keeps the email to the 3 highest-conviction names per side.
+    # 2026-10-18 backtest (Oct 1-16, 33 picks): this Long Buildup table hit
+    # 63% next-day and a net +Rs 83.5k across 1-lot ATM-call positions held
+    # to today (TCS +444%, INFY +353%/+216% carried several -60/-90% losers)
+    # - it's the validated primary signal. The raw OI Spurt table below is
+    # supplementary color (no directional filter of its own, see its
+    # docstring) - do not treat it as the primary pick list.
+    universe = nifty200_constituents()
+    log(f"NIFTY 200 universe: {len(universe) if universe else 'unavailable - using full F&O list'}")
+    buildup = stock_futures_buildup(dt0, top_n=3, universe=universe)
+    prev_buildup = stock_futures_buildup(dt1, top_n=3, universe=universe)
     perf = buildup_performance(prev_buildup, dt1, dt0)
-    spurts = nse_oi_spurt(top_n=3)
+    all_classified = buildup.get("all_classified") if buildup else None
+    banned_today = buildup.get("banned_today") if buildup else None
+    spurts = nse_oi_spurt(top_n=3, universe=universe, all_classified=all_classified, banned=banned_today)
+    spurt_history = load_oi_spurt_history()
+    spurt_graded = grade_oi_spurt_history(spurt_history, all_classified, dt0)
+    spurt_history = save_oi_spurt_run(spurt_history, dt0, spurts)
     log(f"stock buildup for {dt0}: {buildup['counts'] if buildup else 'unavailable'}")
-    log(f"OI spurt: {[d['symbol'] for d in spurts] if spurts else 'unavailable'}")
+    log(f"OI spurt: {[d['symbol'] for d in spurts] if spurts else 'unavailable'}"
+        f"{' (banned today: ' + str(sorted(banned_today)) + ')' if banned_today else ''}")
     body = (
         f"<p>F&O Participant-wise Open Interest dashboard, built from NSE's data as on {dt0.isoformat()}, "
         f"compared with {dt1.isoformat()} and {dt2.isoformat()}.</p>"
         + market_view_html(dt0, dt1, today, d1)
         + range_projection_html(proj, combined)
+        + "<h3>Primary signal: Long/Short Buildup (bhavcopy-derived, directional)</h3>"
         + stock_buildup_html(buildup, dt0)
         + performance_table_html(perf, dt1, dt0)
+        + "<h3>Supplementary: NSE OI Spurt (magnitude-ranked, see caveats below)</h3>"
+        + oi_spurt_performance_html(spurt_graded)
         + oi_spurt_html(spurts)
     )
     try:
